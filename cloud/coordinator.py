@@ -3,10 +3,14 @@ import json
 import os
 import time
 import math
+import hmac
+import hashlib
+import re
 from aiohttp import web
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 participants = {}
+nonces = {}
 global_model = {"status": {}, "path_depth": {}, "round": 0, "updated_at": None, "participants": 0, "samples": 0}
 
 
@@ -22,6 +26,9 @@ def ensure_db():
     if con is None:
         return
     with con:
+        con.execute("""CREATE TABLE IF NOT EXISTS device_keys (
+            device_id TEXT PRIMARY KEY, device_key TEXT NOT NULL,
+            display_name TEXT NOT NULL, created_at BIGINT NOT NULL)""")
         con.execute("""CREATE TABLE IF NOT EXISTS participant_latest (
             device_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
             model JSONB NOT NULL, sample_count INTEGER NOT NULL DEFAULT 0,
@@ -112,32 +119,113 @@ def aggregate():
         con.close()
 
 
-async def update(request):
+
+async def register(request):
     try:
         data = await request.json()
     except Exception:
         return web.json_response({"error": "invalid JSON"}, status=400)
-    device = str(data.get("device_id", ""))[:80]
-    name = str(data.get("name", "Participant")).strip()[:60]
-    model = validate_model(data.get("model"))
-    if not device or not name or not model:
-        return web.json_response({"error": "invalid device, name or model summary"}, status=400)
-    sample_count = model["sample_count"]
-    received = int(time.time())
-    entry = {"device_id": device, "name": name, "model": model,
-             "sample_count": sample_count, "last_seen": received}
-    participants[device] = entry
-    con = connect_db()
-    if con is not None:
-        with con:
-            con.execute("""INSERT INTO participant_latest(device_id,display_name,model,sample_count,last_seen)
-                VALUES(%s,%s,%s,%s,%s) ON CONFLICT(device_id) DO UPDATE SET
-                display_name=EXCLUDED.display_name,model=EXCLUDED.model,
-                sample_count=EXCLUDED.sample_count,last_seen=EXCLUDED.last_seen""",
-                (device, name, json.dumps(model), sample_count, received))
-            con.execute("""INSERT INTO contribution_history(device_id,display_name,model,sample_count,received_at)
-                VALUES(%s,%s,%s,%s,%s)""", (device, name, json.dumps(model), sample_count, received))
-        con.close()
+
+    if not isinstance(data, dict):
+        return web.json_response({"error": "JSON object required"}, status=400)
+    device = str(data.get("device_id", ""))
+    key = str(data.get("device_key", ""))
+    name = str(data.get("name", "")).strip()[:60]
+
+    if not re.fullmatch(r"[a-f0-9-]{36}", device):
+        return web.json_response({"error": "invalid device"}, status=400)
+    if not re.fullmatch(r"[a-f0-9]{64}", key) or not name:
+        return web.json_response({"error": "invalid registration"}, status=400)
+
+    with connect_db() as con:
+        row = con.execute(
+            "SELECT device_key FROM device_keys WHERE device_id=%s",
+            (device,)
+        ).fetchone()
+        if row and not hmac.compare_digest(row[0], key):
+            return web.json_response({"error": "device already registered"}, status=409)
+        con.execute("""
+            INSERT INTO device_keys(device_id,device_key,display_name,created_at)
+            VALUES(%s,%s,%s,%s)
+            ON CONFLICT(device_id) DO UPDATE
+            SET display_name=EXCLUDED.display_name
+        """, (device, key, name, int(time.time())))
+
+    return web.json_response({"registered": True})
+
+
+async def update(request):
+    raw = await request.read()
+    device = request.headers.get("X-Device-ID", "")
+    timestamp = request.headers.get("X-Timestamp", "")
+    nonce = request.headers.get("X-Nonce", "")
+    signature = request.headers.get("X-Signature", "")
+
+    if len(raw) > 65536:
+        return web.json_response({"error": "payload too large"}, status=413)
+    if not re.fullmatch(r"[a-f0-9-]{36}", device):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not timestamp.isdigit() or abs(time.time() - int(timestamp)) > 300:
+        return web.json_response({"error": "expired timestamp"}, status=401)
+    if not re.fullmatch(r"[a-f0-9]{32}", nonce):
+        return web.json_response({"error": "invalid nonce"}, status=401)
+    if not re.fullmatch(r"[a-f0-9]{64}", signature):
+        return web.json_response({"error": "invalid signature"}, status=401)
+
+    now = time.time()
+    for old, expiry in list(nonces.items()):
+        if expiry < now:
+            del nonces[old]
+    if (device, nonce) in nonces:
+        return web.json_response({"error": "replayed request"}, status=409)
+
+    with connect_db() as con:
+        row = con.execute(
+            "SELECT device_key,display_name FROM device_keys WHERE device_id=%s",
+            (device,)
+        ).fetchone()
+
+    if not row:
+        return web.json_response({"error": "device not registered"}, status=401)
+
+    key, name = row
+    message = timestamp.encode() + b"." + nonce.encode() + b"." + raw
+    expected = hmac.new(bytes.fromhex(key), message, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return web.json_response({"error": "signature rejected"}, status=401)
+
+    nonces[(device, nonce)] = now + 600
+
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "JSON object required"}, status=400)
+    except Exception:
+        return web.json_response({"error": "invalid JSON"}, status=400)
+
+    if data.get("device_id") != device:
+        return web.json_response({"error": "device mismatch"}, status=400)
+
+    model_data = validate_model(data.get("model"))
+    if not model_data:
+        return web.json_response({"error": "invalid model summary"}, status=400)
+
+    received = int(now)
+    with connect_db() as con:
+        con.execute("""
+            INSERT INTO participant_latest
+            (device_id,display_name,model,sample_count,last_seen)
+            VALUES(%s,%s,%s,%s,%s)
+            ON CONFLICT(device_id) DO UPDATE SET
+            display_name=EXCLUDED.display_name,model=EXCLUDED.model,
+            sample_count=EXCLUDED.sample_count,last_seen=EXCLUDED.last_seen
+        """, (device, name, json.dumps(model_data), model_data["sample_count"], received))
+        con.execute("""
+            INSERT INTO contribution_history
+            (device_id,display_name,model,sample_count,received_at)
+            VALUES(%s,%s,%s,%s,%s)
+        """, (device, name, json.dumps(model_data), model_data["sample_count"], received))
+
     aggregate()
     return web.json_response({"accepted": True, "round": global_model["round"]})
 
@@ -164,6 +252,7 @@ async def startup(app):
 
 app = web.Application(client_max_size=1024 * 64)
 app.on_startup.append(startup)
+app.router.add_post("/api/register", register)
 app.router.add_post("/api/update", update)
 app.router.add_get("/api/dashboard", dashboard)
 app.router.add_get("/api/model", model)

@@ -1,5 +1,5 @@
 """Local opt-in passive metadata agent. Raw navigation metadata stays on-device."""
-import json, os, re, sqlite3, uuid, time, sys, stat
+import json, os, re, sqlite3, uuid, time, sys, stat, hmac, hashlib, secrets
 from pathlib import Path
 from aiohttp import web, ClientSession
 
@@ -115,12 +115,59 @@ def train():
 
 async def train_and_sync():
     ident = identity()
-    if not ident.get("name") or not ident.get("monitoring_enabled"): return False
+    if not ident.get("name") or not ident.get("monitoring_enabled"):
+        return False
+
     try:
+        device_key = ident.get("device_key", "")
+        if not re.fullmatch(r"[a-f0-9]{64}", device_key):
+            return False
+
+        payload = {
+            "device_id": ident["device_id"],
+            "name": ident["name"],
+            "model": train()
+        }
+
         async with ClientSession() as session:
-            async with session.post(CLOUD_URL+"/api/update", json={"device_id":ident["device_id"],"name":ident["name"],"model":train()}, timeout=8) as resp:
-                return resp.status == 200
-    except Exception: return False
+            async with session.post(
+                CLOUD_URL + "/api/register",
+                json={
+                    "device_id": ident["device_id"],
+                    "device_key": device_key,
+                    "name": ident["name"]
+                },
+                timeout=8
+            ) as registration:
+                if registration.status != 200:
+                    return False
+
+            raw = json.dumps(payload, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = secrets.token_hex(16)
+            message = timestamp.encode() + b"." + nonce.encode() + b"." + raw
+            signature = hmac.new(
+                bytes.fromhex(device_key), message, hashlib.sha256
+            ).hexdigest()
+
+            headers = {
+                "Content-Type": "application/json",
+                "X-Device-ID": ident["device_id"],
+                "X-Timestamp": timestamp,
+                "X-Nonce": nonce,
+                "X-Signature": signature
+            }
+
+            async with session.post(
+                CLOUD_URL + "/api/update",
+                data=raw,
+                headers=headers,
+                timeout=8
+            ) as response:
+                return response.status == 200
+
+    except Exception:
+        return False
 
 async def status(request):
     ident=identity()
