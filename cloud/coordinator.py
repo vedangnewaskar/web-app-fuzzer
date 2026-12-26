@@ -258,8 +258,7 @@ app.router.add_get("/api/dashboard", dashboard)
 app.router.add_get("/api/model", model)
 app.router.add_get("/api/health", lambda r: web.json_response({"status": "ok", "storage": "postgres" if DATABASE_URL else "memory-only"}))
 app.router.add_get("/", home)
-if __name__ == "__main__":
-    web.run_app(app, host="0.0.0.0", port=int(os.getenv("PORT", "9000")))
+
 
 
 
@@ -493,3 +492,7 @@ async def fl_update(request):
 
 app.router.add_get("/api/fl/model", fl_model)
 app.router.add_post("/api/fl/update", fl_update)
+
+
+if __name__ == "__main__":
+    web.run_app(app, host="0.0.0.0", port=int(os.getenv("PORT", "9000")))
