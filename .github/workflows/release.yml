@@ -1,0 +1,73 @@
+name: Build and publish participant downloads
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [macos-14, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: python -m pip install -r requirements.txt -r requirements-desktop.txt -r requirements-cloud.txt pyinstaller
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - name: Set coordinator URL in packaged app (optional repository variable)
+        shell: bash
+        env:
+          FL_SERVER_URL: ${{ vars.FUZZER_FL_SERVER }}
+        run: |
+          if [ -n "$FL_SERVER_URL" ]; then printf '%s\n' "$FL_SERVER_URL" > configs/cloud_server.txt; fi
+      - name: Build Windows one-file EXE
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name WebAppFuzzer --add-data "frontend/dist;frontend/dist" --add-data "configs;configs" --collect-all aiohttp --collect-all webview desktop/packaged.py
+      - name: Build macOS app bundle
+        if: runner.os == 'macOS'
+        run: pyinstaller --noconfirm --clean --windowed --name WebAppFuzzer --add-data "frontend/dist:frontend/dist" --add-data "configs:configs" --collect-all aiohttp --collect-all webview desktop/packaged.py
+      - name: Create macOS DMG
+        if: runner.os == 'macOS'
+        run: hdiutil create -volname WebAppFuzzer -srcfolder dist/WebAppFuzzer.app -ov -format UDZO WebAppFuzzer-macOS.dmg
+      - name: Rename Windows download
+        if: runner.os == 'Windows'
+        run: Copy-Item dist/WebAppFuzzer.exe WebAppFuzzer-Windows.exe
+      - name: Upload platform installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ runner.os }}
+          path: |
+            WebAppFuzzer-macOS.dmg
+            WebAppFuzzer-Windows.exe
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zip Chrome extension
+        run: cd browser-extension && zip -r ../WebAppFuzzer-Chrome-Extension.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chrome-extension
+          path: WebAppFuzzer-Chrome-Extension.zip
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, extension]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release with installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" release-assets/* --title "Web App Fuzzer ${GITHUB_REF_NAME}" --generate-notes

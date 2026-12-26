@@ -1,0 +1,1 @@
+Deploy this directory as a Vercel static site (Project Root Directory = `download-site`). The buttons download the latest assets from GitHub Releases. The first links work after a tagged release has been published. Update Chrome Web Store installation instructions after extension publication.

@@ -1,0 +1,2 @@
+# Replace with your deployed HTTPS coordinator URL before creating participant releases.
+http://127.0.0.1:9000

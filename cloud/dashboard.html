@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fuzzer FL Coordinator</title><style>
+body{font:15px system-ui;background:#0b1117;color:#e7edf3;margin:32px}h1{font-size:25px}
+.panel{background:#151e27;border:1px solid #283744;border-radius:12px;padding:18px;margin:16px 0}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid #283744}
+small{color:#9aa9b8}.metric{font-size:28px;font-weight:700}
+</style></head><body><h1>Federated Web App Fuzzer</h1><p><small>Research coordinator · live participant contributions</small></p>
+<div class="panel"><div id="round" class="metric">—</div><small>Global aggregation round</small>
+<div id="summary"></div></div><div class="panel"><h2>Participants</h2><table><thead><tr><th>Name</th><th>Device</th><th>Local samples</th><th>Last contribution</th></tr></thead><tbody id="rows"></tbody></table></div>
+<script>
+async function refresh(){try{const r=await fetch('/api/dashboard');const d=await r.json();document.querySelector('#round').textContent=d.model.round;
+document.querySelector('#summary').textContent=`${d.participants.length} participants · ${d.model.samples||0} aggregated observations`;
+document.querySelector('#rows').innerHTML=d.participants.map(p=>`<tr><td>${escapeHtml(p.name)}</td><td>${p.device_id.slice(0,8)}…</td><td>${p.samples}</td><td>${new Date(p.last_seen*1000).toLocaleString()}</td></tr>`).join('')||'<tr><td colspan="4">No participants yet</td></tr>';}catch(e){document.querySelector('#summary').textContent='Coordinator unavailable';}}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+refresh();setInterval(refresh,5000);
+</script></body></html>

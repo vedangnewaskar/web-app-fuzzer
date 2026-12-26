@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Web Fuzzer Passive Research Collector",
+  "version": "0.1.0",
+  "description": "Opt-in collection of privacy-filtered navigation response metadata for local research.",
+  "permissions": [
+    "webRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

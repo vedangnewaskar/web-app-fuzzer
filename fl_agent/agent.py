@@ -1,0 +1,157 @@
+"""Local opt-in passive metadata agent. Raw navigation metadata stays on-device."""
+import json, os, re, sqlite3, uuid, time, sys, stat
+from pathlib import Path
+from aiohttp import web, ClientSession
+
+ROOT = Path.home() / ".web-app-fuzzer"
+ROOT.mkdir(parents=True, exist_ok=True)
+try: ROOT.chmod(0o700)
+except OSError: pass
+DB = ROOT / "observations.sqlite3"
+IDENTITY = ROOT / "identity.json"
+APP_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+
+def configured_cloud_url():
+    override = os.environ.get("FUZZER_FL_SERVER", "").strip()
+    if override: return override.rstrip("/")
+    config = APP_ROOT / "configs" / "cloud_server.txt"
+    if config.exists():
+        for line in config.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"): return line.rstrip("/")
+    return "http://127.0.0.1:9000"
+CLOUD_URL = configured_cloud_url()
+
+def identity():
+    if IDENTITY.exists():
+        data = json.loads(IDENTITY.read_text())
+        if "device_key" not in data: data["device_key"] = uuid.uuid4().hex + uuid.uuid4().hex
+    else:
+        data = {"device_id": str(uuid.uuid4()), "device_key": uuid.uuid4().hex + uuid.uuid4().hex,
+                "name": "", "monitoring_enabled": False}
+    IDENTITY.write_text(json.dumps(data))
+    try: IDENTITY.chmod(0o600)
+    except OSError: pass
+    return data
+
+def db():
+    con = sqlite3.connect(DB)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("""CREATE TABLE IF NOT EXISTS observations(
+        id INTEGER PRIMARY KEY, host TEXT, path_template TEXT, status INTEGER, observed_at INTEGER)""")
+    con.commit()
+    try: DB.chmod(0o600)
+    except OSError: pass
+    return con
+
+def safe_host(value):
+    value = str(value).lower().strip().rstrip(".")
+    if len(value) > 253 or not re.fullmatch(r"[a-z0-9.-]+", value): return ""
+    if ".." in value or value.startswith(".") or value.endswith("."): return ""
+    return value
+
+def safe_path(value):
+    # Keep route shape while replacing arbitrary user/content identifiers.
+    parts = [p for p in str(value).split("/") if p][:20]
+    safe = []
+    for part in parts:
+        if re.fullmatch(r"(api|v[0-9]+|users|user|account|accounts|products|product|items|item|search|login|logout|settings|dashboard|home|about|help|static|assets|images|docs|health|status|posts|post|comments|orders|order|cart|checkout)", part, re.I):
+            safe.append(part.lower())
+        elif re.fullmatch(r"[a-z0-9_-]{1,20}\.[a-z0-9]{1,5}", part, re.I):
+            safe.append(":file")
+        else: safe.append(":segment")
+    return ("/" + "/".join(safe))[:200] or "/"
+
+async def enroll(request):
+    try: body = await request.json()
+    except Exception: return web.json_response({"error":"invalid JSON"}, status=400)
+    name = str(body.get("name", "")).strip()[:60]
+    if not name: return web.json_response({"error":"name required"}, status=400)
+    ident = identity(); ident["name"] = name; ident["monitoring_enabled"] = False
+    identity_write(ident)
+    return web.json_response({"device_id":ident["device_id"], "name":name})
+
+def identity_write(data):
+    IDENTITY.write_text(json.dumps(data))
+    try: IDENTITY.chmod(0o600)
+    except OSError: pass
+
+async def consent(request):
+    try: body = await request.json()
+    except Exception: return web.json_response({"error":"invalid JSON"}, status=400)
+    ident = identity()
+    if not ident.get("name"): return web.json_response({"error":"register first"}, status=403)
+    ident["monitoring_enabled"] = body.get("enabled") is True
+    identity_write(ident)
+    return web.json_response({"monitoring_enabled":ident["monitoring_enabled"]})
+
+async def observe(request):
+    try: body = await request.json()
+    except Exception: return web.json_response({"error":"invalid JSON"}, status=400)
+    ident = identity()
+    if not ident.get("name") or not ident.get("monitoring_enabled", False):
+        return web.json_response({"error":"monitoring not enabled"}, status=403)
+    host = safe_host(body.get("host", "")); path = safe_path(body.get("path_template", "/"))
+    try: status = int(body.get("status", -1))
+    except (TypeError, ValueError): status = -1
+    if not host or status < 100 or status > 599:
+        return web.json_response({"error":"invalid observation"}, status=400)
+    with db() as con:
+        con.execute("INSERT INTO observations(host,path_template,status,observed_at) VALUES(?,?,?,?)",
+                    (host,path,status,int(time.time())))
+        count = con.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
+    synced = False
+    if count >= 25 and count % 25 == 0: synced = await train_and_sync()
+    return web.json_response({"accepted":True,"local_observations":count,"sync_attempted":count >= 25 and count % 25 == 0,"synced":synced})
+
+def train():
+    with db() as con: rows = con.execute("SELECT status,path_template FROM observations").fetchall()
+    buckets = {"2xx":0,"3xx":0,"4xx":0,"5xx":0,"other":0}; depths = [0,0,0,0,0]
+    for status,path in rows:
+        key = f"{status//100}xx" if status//100 in (2,3,4,5) else "other"; buckets[key] += 1
+        depths[min(4, len([x for x in path.split("/") if x]))] += 1
+    total = max(1,len(rows))
+    return {"status":{k:v/total for k,v in buckets.items()},"path_depth":{str(i):v/total for i,v in enumerate(depths)},"sample_count":len(rows)}
+
+async def train_and_sync():
+    ident = identity()
+    if not ident.get("name") or not ident.get("monitoring_enabled"): return False
+    try:
+        async with ClientSession() as session:
+            async with session.post(CLOUD_URL+"/api/update", json={"device_id":ident["device_id"],"name":ident["name"],"model":train()}, timeout=8) as resp:
+                return resp.status == 200
+    except Exception: return False
+
+async def status(request):
+    ident=identity()
+    with db() as con: count=con.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
+    return web.json_response({"registered":bool(ident.get("name")),"name":ident.get("name",""),
+        "monitoring_enabled":bool(ident.get("monitoring_enabled",False)),"device_id":ident["device_id"],
+        "observations":count,"cloud":CLOUD_URL})
+
+ALLOWED_WEB_ORIGINS = {"http://127.0.0.1:5173", "http://localhost:5173"}
+def allowed_origin(origin):
+    return origin in ALLOWED_WEB_ORIGINS or bool(re.fullmatch(r"chrome-extension://[a-p]{32}", origin or ""))
+
+@web.middleware
+async def cors(request, handler):
+    origin = request.headers.get("Origin")
+    if origin and not allowed_origin(origin):
+        return web.json_response({"error":"origin not allowed"}, status=403)
+    if request.method == "OPTIONS":
+        response = web.Response(status=204)
+    else:
+        if origin and request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.headers.get("X-Research-Agent") != "1":
+            return web.json_response({"error":"missing local agent request header"}, status=403)
+        response = await handler(request)
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Research-Agent"
+    return response
+
+app=web.Application(client_max_size=16*1024, middlewares=[cors])
+app.router.add_post("/enroll",enroll); app.router.add_post("/consent",consent)
+app.router.add_post("/observe",observe); app.router.add_get("/status",status)
+if __name__=="__main__": web.run_app(app,host="127.0.0.1",port=8765)
