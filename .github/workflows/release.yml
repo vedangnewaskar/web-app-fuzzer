@@ -19,7 +19,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: python -m pip install -r requirements.txt -r requirements-desktop.txt -r requirements-cloud.txt pyinstaller
+      - run: python -m pip install -r requirements.txt -r requirements-desktop.txt -r requirements-fl.txt pyinstaller
       - run: npm ci && npm run build
         working-directory: frontend
       - name: Set coordinator URL in packaged app (optional repository variable)
@@ -31,10 +31,10 @@ jobs:
       - name: Build Windows one-file EXE
         if: runner.os == 'Windows'
         shell: pwsh
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name WebAppFuzzer --add-data "frontend/dist;frontend/dist" --add-data "configs;configs" --collect-all aiohttp --collect-all webview desktop/packaged.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name WebAppFuzzer --add-data "frontend/dist;frontend/dist" --add-data "configs;configs" --collect-all aiohttp --collect-all webview --collect-all tensorflow --collect-all sklearn --collect-all numpy desktop/packaged.py
       - name: Build macOS app bundle
         if: runner.os == 'macOS'
-        run: pyinstaller --noconfirm --clean --windowed --name WebAppFuzzer --add-data "frontend/dist:frontend/dist" --add-data "configs:configs" --collect-all aiohttp --collect-all webview desktop/packaged.py
+        run: pyinstaller --noconfirm --clean --windowed --name WebAppFuzzer --add-data "frontend/dist:frontend/dist" --add-data "configs:configs" --collect-all aiohttp --collect-all webview --collect-all tensorflow --collect-all sklearn --collect-all numpy desktop/packaged.py
       - name: Create macOS DMG
         if: runner.os == 'macOS'
         run: hdiutil create -volname WebAppFuzzer -srcfolder dist/WebAppFuzzer.app -ov -format UDZO WebAppFuzzer-macOS.dmg
