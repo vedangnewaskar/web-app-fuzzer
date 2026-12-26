@@ -336,6 +336,11 @@ async def fl_model(request):
     if isinstance(weights, str):
         weights = json.loads(weights)
 
+    # Round zero is an uninitialized model, regardless of the
+    # database's non-null placeholder value.
+    if int(row[1]) == 0:
+        weights = None
+
     return web.json_response({
         "model_version": row[0],
         "round": row[1],
@@ -439,7 +444,7 @@ async def fl_update(request):
                     "submitted_base_round": base_round,
                 }, status=409)
 
-            if current:
+            if current and current_round > 0:
                 old_weights = current[1]
                 if isinstance(old_weights, str):
                     old_weights = json.loads(old_weights)
@@ -456,6 +461,7 @@ async def fl_update(request):
                     for old, new in zip(previous, incoming)
                 ]
             else:
+                # First participant initializes the global model.
                 merged = incoming
                 total = samples
 
