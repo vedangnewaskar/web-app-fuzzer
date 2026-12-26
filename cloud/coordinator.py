@@ -260,3 +260,236 @@ app.router.add_get("/api/health", lambda r: web.json_response({"status": "ok", "
 app.router.add_get("/", home)
 if __name__ == "__main__":
     web.run_app(app, host="0.0.0.0", port=int(os.getenv("PORT", "9000")))
+
+
+
+
+# TensorFlow federated model protocol.
+# The cloud coordinator intentionally does not import TensorFlow.
+FL_MODEL_VERSION = 1
+FL_WEIGHT_SHAPES = [
+    (8, 16), (16,),
+    (16, 4), (4,),
+    (4, 16), (16,),
+    (16, 8), (8,),
+]
+
+
+def fl_validate_weights(weights):
+    import numpy as np
+
+    if not isinstance(weights, list) or len(weights) != len(FL_WEIGHT_SHAPES):
+        return None
+
+    result = []
+    for incoming, shape in zip(weights, FL_WEIGHT_SHAPES):
+        try:
+            array = np.asarray(incoming, dtype=np.float32)
+        except (TypeError, ValueError):
+            return None
+
+        if array.shape != shape:
+            return None
+        if not np.isfinite(array).all():
+            return None
+        if np.max(np.abs(array)) > 1000:
+            return None
+
+        result.append(array)
+
+    return result
+
+
+def fl_ensure_table(con):
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS fl_global_model (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            model_version INTEGER NOT NULL,
+            round INTEGER NOT NULL,
+            weights JSONB NOT NULL,
+            samples BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+        )
+    """)
+
+
+async def fl_model(request):
+    con = connect_db()
+    try:
+        with con:
+            fl_ensure_table(con)
+            row = con.execute("""
+                SELECT model_version, round, weights, samples, updated_at
+                FROM fl_global_model WHERE id = 1
+            """).fetchone()
+    finally:
+        con.close()
+
+    if not row:
+        return web.json_response({
+            "model_version": FL_MODEL_VERSION,
+            "round": 0,
+            "samples": 0,
+            "weights": None,
+        })
+
+    weights = row[2]
+    if isinstance(weights, str):
+        weights = json.loads(weights)
+
+    return web.json_response({
+        "model_version": row[0],
+        "round": row[1],
+        "weights": weights,
+        "samples": row[3],
+        "updated_at": row[4],
+    })
+
+
+async def fl_update(request):
+    raw = await request.read()
+
+    if len(raw) > 2_000_000:
+        return web.json_response({"error": "payload too large"}, status=413)
+
+    device = request.headers.get("X-Device-ID", "")
+    timestamp = request.headers.get("X-Timestamp", "")
+    nonce = request.headers.get("X-Nonce", "")
+    signature = request.headers.get("X-Signature", "")
+
+    if not re.fullmatch(r"[a-f0-9-]{36}", device):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if not timestamp.isdigit() or abs(time.time() - int(timestamp)) > 300:
+        return web.json_response({"error": "expired timestamp"}, status=401)
+    if not re.fullmatch(r"[a-f0-9]{32}", nonce):
+        return web.json_response({"error": "invalid nonce"}, status=401)
+    if not re.fullmatch(r"[a-f0-9]{64}", signature):
+        return web.json_response({"error": "invalid signature"}, status=401)
+
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return web.json_response({"error": "invalid JSON"}, status=400)
+
+    if not isinstance(data, dict) or data.get("device_id") != device:
+        return web.json_response({"error": "device mismatch"}, status=400)
+    if data.get("model_version") != FL_MODEL_VERSION:
+        return web.json_response({"error": "unsupported model version"}, status=400)
+
+    samples = data.get("sample_count")
+    if isinstance(samples, bool) or not isinstance(samples, int) or not 100 <= samples <= 100000:
+        return web.json_response({"error": "invalid sample count"}, status=400)
+
+    base_round = data.get("base_round")
+    if isinstance(base_round, bool) or not isinstance(base_round, int) or base_round < 0:
+        return web.json_response({"error": "invalid base round"}, status=400)
+
+    incoming = fl_validate_weights(data.get("weights"))
+    if incoming is None:
+        return web.json_response({"error": "invalid weights"}, status=400)
+
+    con = connect_db()
+    try:
+        with con:
+            fl_ensure_table(con)
+
+            # Serialize concurrent updates, including the first contribution.
+            con.execute("SELECT pg_advisory_xact_lock(728194621)")
+
+            registration = con.execute(
+                "SELECT device_key FROM device_keys WHERE device_id = %s",
+                (device,)
+            ).fetchone()
+
+            if not registration:
+                return web.json_response({"error": "device not registered"}, status=401)
+
+            message = timestamp.encode() + b"." + nonce.encode() + b"." + raw
+            expected = hmac.new(
+                bytes.fromhex(registration[0]),
+                message,
+                hashlib.sha256
+            ).hexdigest()
+
+            if not hmac.compare_digest(expected, signature):
+                return web.json_response({"error": "signature rejected"}, status=401)
+
+            now = time.time()
+            for old, expiry in list(nonces.items()):
+                if expiry < now:
+                    del nonces[old]
+
+            if (device, nonce) in nonces:
+                return web.json_response({"error": "replayed request"}, status=409)
+
+            nonces[(device, nonce)] = now + 600
+
+            current = con.execute("""
+                SELECT round, weights, samples
+                FROM fl_global_model
+                WHERE id = 1
+                FOR UPDATE
+            """).fetchone()
+
+            current_round = int(current[0]) if current else 0
+
+            if base_round != current_round:
+                return web.json_response({
+                    "error": "stale model round",
+                    "current_round": current_round,
+                    "submitted_base_round": base_round,
+                }, status=409)
+
+            if current:
+                old_weights = current[1]
+                if isinstance(old_weights, str):
+                    old_weights = json.loads(old_weights)
+
+                previous = fl_validate_weights(old_weights)
+                if previous is None:
+                    return web.json_response({"error": "stored model invalid"}, status=500)
+
+                old_samples = int(current[2])
+                total = old_samples + samples
+
+                merged = [
+                    (old * old_samples + new * samples) / total
+                    for old, new in zip(previous, incoming)
+                ]
+            else:
+                merged = incoming
+                total = samples
+
+            round_number = current_round + 1
+            merged_json = [w.tolist() for w in merged]
+            updated = int(time.time())
+
+            con.execute("""
+                INSERT INTO fl_global_model
+                    (id, model_version, round, weights, samples, updated_at)
+                VALUES (1, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    model_version = EXCLUDED.model_version,
+                    round = EXCLUDED.round,
+                    weights = EXCLUDED.weights,
+                    samples = EXCLUDED.samples,
+                    updated_at = EXCLUDED.updated_at
+            """, (
+                FL_MODEL_VERSION,
+                round_number,
+                json.dumps(merged_json),
+                total,
+                updated,
+            ))
+    finally:
+        con.close()
+
+    return web.json_response({
+        "accepted": True,
+        "round": round_number,
+        "samples": total,
+    })
+
+
+app.router.add_get("/api/fl/model", fl_model)
+app.router.add_post("/api/fl/update", fl_update)

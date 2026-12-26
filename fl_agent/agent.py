@@ -4,6 +4,7 @@ import json, os, re, sqlite3, uuid, time, sys, stat, hmac, hashlib, secrets
 from pathlib import Path
 from aiohttp import web, ClientSession
 from ml_detector import train as train_ml, predict as predict_ml
+from federated import sync_federated
 
 ROOT = Path.home() / ".web-app-fuzzer"
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -138,8 +139,9 @@ async def observe(request):
         synced = await train_and_sync()
 
     ml_training = None
+    federated_sync = None
 
-    # Train local ML models every 100 new opted-in observations.
+    # Train local models and contribute weights every 100 opted-in observations.
     if count >= 100 and count % 100 == 0:
         try:
             with db() as con:
@@ -151,6 +153,26 @@ async def observe(request):
             ml_training = await asyncio.to_thread(
                 train_ml, rows, epochs=10, trusted_local=True
             )
+
+            # Registration is performed by the existing histogram sync.
+            # Do not send observations, hosts, or paths to the cloud.
+            try:
+                federated_sync = await sync_federated(
+                    rows,
+                    ident["device_id"],
+                    ident["device_key"],
+                    CLOUD_URL,
+                    epochs=3,
+                )
+            except Exception as exc:
+                print(
+                    f"Federated sync failed: {type(exc).__name__}: {exc}"
+                )
+                federated_sync = {
+                    "accepted": False,
+                    "error": type(exc).__name__,
+                }
+
         except Exception as exc:
             print(f"Local ML training failed: {type(exc).__name__}: {exc}")
 
@@ -160,6 +182,7 @@ async def observe(request):
         "sync_attempted": count >= 25 and count % 25 == 0,
         "synced": synced,
         "ml_training": ml_training,
+        "federated_sync": federated_sync,
         "local_prediction": local_prediction
     })
 

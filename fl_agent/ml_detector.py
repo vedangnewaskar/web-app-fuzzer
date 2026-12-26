@@ -1,9 +1,10 @@
-"""Local CPU-based anomaly detection for Web App Fuzzer."""
+"""Local CPU anomaly detection: Isolation Forest + TensorFlow autoencoder."""
 
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import math
 import json
+import time
 
 import joblib
 import numpy as np
@@ -23,7 +24,6 @@ def extract_features(rows):
 
     for host, path, status, observed_at in rows:
         status = int(status)
-
         status_features = [
             float(200 <= status < 300),
             float(300 <= status < 400),
@@ -32,11 +32,10 @@ def extract_features(rows):
             float(not (200 <= status < 600)),
         ]
 
-        depth = min(str(path).strip("/").count("/") + (
-            1 if str(path).strip("/") else 0
-        ), 10) / 10.0
+        clean_path = str(path).strip("/")
+        depth = min(clean_path.count("/") + (1 if clean_path else 0), 10) / 10.0
 
-        dt = datetime.fromtimestamp(int(observed_at))
+        dt = datetime.fromtimestamp(int(observed_at), tz=timezone.utc)
         seconds = dt.hour * 3600 + dt.minute * 60 + dt.second
         angle = 2 * math.pi * seconds / 86400
 
@@ -64,12 +63,11 @@ def build_autoencoder():
 
 def train(rows, epochs=20, trusted_local=False):
     if len(rows) < MIN_TRAINING_SAMPLES:
-        raise ValueError(
-            f"Need at least {MIN_TRAINING_SAMPLES} observations; got {len(rows)}."
-        )
+        raise ValueError(f"Need at least {MIN_TRAINING_SAMPLES} observations.")
 
     X = extract_features(rows)
 
+    # Isolation Forest uses a participant-local scaler.
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
 
@@ -81,30 +79,29 @@ def train(rows, epochs=20, trusted_local=False):
     )
     isolation_forest.fit(X_scaled)
 
+    # Autoencoder uses shared raw features for compatible federated weights.
     tf.keras.utils.set_random_seed(42)
     autoencoder = build_autoencoder()
     autoencoder.fit(
-        X_scaled,
-        X_scaled,
+        X, X,
         epochs=epochs,
-        batch_size=min(32, len(X_scaled)),
+        batch_size=min(32, len(X)),
         shuffle=True,
         verbose=0,
     )
 
-    reconstructed = autoencoder.predict(X_scaled, verbose=0)
-    errors = np.mean(np.square(X_scaled - reconstructed), axis=1)
+    reconstructed = autoencoder.predict(X, verbose=0)
+    errors = np.mean(np.square(X - reconstructed), axis=1)
     threshold = float(np.percentile(errors, 95))
 
-    joblib.dump(
-        {
-            "scaler": scaler,
-            "detector": isolation_forest,
-            "feature_count": FEATURE_COUNT,
-        },
-        MODEL_DIR / "isolation_forest.joblib",
-    )
+    joblib.dump({
+        "scaler": scaler,
+        "detector": isolation_forest,
+        "feature_count": FEATURE_COUNT,
+    }, MODEL_DIR / "isolation_forest.joblib")
+
     autoencoder.save(MODEL_DIR / "normal_autoencoder.keras")
+
     np.savez(
         MODEL_DIR / "autoencoder_threshold.npz",
         threshold=threshold,
@@ -113,8 +110,9 @@ def train(rows, epochs=20, trusted_local=False):
     (MODEL_DIR / "training_metadata.json").write_text(json.dumps({
         "trusted_local": bool(trusted_local),
         "sample_count": len(rows),
-        "trained_at": int(__import__("time").time()),
+        "trained_at": int(time.time()),
         "feature_count": FEATURE_COUNT,
+        "autoencoder_feature_space": "raw_v1",
     }))
 
     return {
@@ -134,21 +132,22 @@ def predict(row):
     detector_path = MODEL_DIR / "isolation_forest.joblib"
     autoencoder_path = MODEL_DIR / "normal_autoencoder.keras"
     threshold_path = MODEL_DIR / "autoencoder_threshold.npz"
+    metadata_path = MODEL_DIR / "training_metadata.json"
 
     if not all(p.exists() for p in (
-        detector_path, autoencoder_path, threshold_path
+        detector_path, autoencoder_path, threshold_path, metadata_path
     )):
         raise FileNotFoundError("Train the detector before making predictions.")
 
     global _MODEL_CACHE, _MODEL_CACHE_STAMP
 
-    metadata_path = MODEL_DIR / "training_metadata.json"
-    if not metadata_path.exists():
-        raise RuntimeError("No locally trained participant model is available.")
-
     metadata = json.loads(metadata_path.read_text())
+
     if metadata.get("trusted_local") is not True:
-        raise RuntimeError("Synthetic/untrusted model cannot score participant observations.")
+        raise RuntimeError("Synthetic/untrusted model cannot score observations.")
+
+    if metadata.get("autoencoder_feature_space") != "raw_v1":
+        raise RuntimeError("Old incompatible autoencoder. Retrain locally.")
 
     stamp = (
         detector_path.stat().st_mtime_ns,
@@ -171,10 +170,8 @@ def predict(row):
     isolation_score = float(saved["detector"].decision_function(X_scaled)[0])
     isolation_anomaly = bool(saved["detector"].predict(X_scaled)[0] == -1)
 
-    reconstructed = model.predict(X_scaled, verbose=0)
-    reconstruction_error = float(
-        np.mean(np.square(X_scaled - reconstructed))
-    )
+    reconstructed = model.predict(X, verbose=0)
+    reconstruction_error = float(np.mean(np.square(X - reconstructed)))
     autoencoder_anomaly = reconstruction_error > threshold
 
     return {
