@@ -1,7 +1,9 @@
 """Local opt-in passive metadata agent. Raw navigation metadata stays on-device."""
+import asyncio
 import json, os, re, sqlite3, uuid, time, sys, stat, hmac, hashlib, secrets
 from pathlib import Path
 from aiohttp import web, ClientSession
+from ml_detector import train as train_ml, predict as predict_ml
 
 ROOT = Path.home() / ".web-app-fuzzer"
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -9,6 +11,7 @@ try: ROOT.chmod(0o700)
 except OSError: pass
 DB = ROOT / "observations.sqlite3"
 IDENTITY = ROOT / "identity.json"
+GLOBAL_MODEL = ROOT / "global_model.json"
 APP_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
 
 def configured_cloud_url():
@@ -22,16 +25,37 @@ def configured_cloud_url():
     return "http://127.0.0.1:9000"
 CLOUD_URL = configured_cloud_url()
 
+
 def identity():
     if IDENTITY.exists():
         data = json.loads(IDENTITY.read_text())
-        if "device_key" not in data: data["device_key"] = uuid.uuid4().hex + uuid.uuid4().hex
     else:
-        data = {"device_id": str(uuid.uuid4()), "device_key": uuid.uuid4().hex + uuid.uuid4().hex,
-                "name": "", "monitoring_enabled": False}
-    IDENTITY.write_text(json.dumps(data))
-    try: IDENTITY.chmod(0o600)
-    except OSError: pass
+        data = {
+            "device_id": str(uuid.uuid4()),
+            "name": "",
+            "monitoring_enabled": False,
+        }
+
+    # Upgrade missing or legacy device keys to 256-bit keys.
+    key = data.get("device_key", "")
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
+        data["device_key"] = secrets.token_hex(32)
+    data.setdefault("name", "")
+    data.setdefault("monitoring_enabled", False)
+    # Write atomically and restrict file permissions.
+    temp_identity = IDENTITY.with_suffix(".tmp")
+    temp_identity.write_text(json.dumps(data))
+    try:
+        temp_identity.chmod(0o600)
+    except OSError:
+        pass
+    temp_identity.replace(IDENTITY)
+
+    try:
+        IDENTITY.chmod(0o600)
+    except OSError:
+        pass
+
     return data
 
 def db():
@@ -96,13 +120,48 @@ async def observe(request):
     except (TypeError, ValueError): status = -1
     if not host or status < 100 or status > 599:
         return web.json_response({"error":"invalid observation"}, status=400)
+
+    local_prediction = None
+    observation = (host, path, status, int(time.time()))
+    try:
+        local_prediction = await asyncio.to_thread(predict_ml, observation)
+    except (FileNotFoundError, RuntimeError):
+        pass
+    except Exception as exc:
+        print(f"Local prediction failed: {type(exc).__name__}: {exc}")
     with db() as con:
         con.execute("INSERT INTO observations(host,path_template,status,observed_at) VALUES(?,?,?,?)",
                     (host,path,status,int(time.time())))
         count = con.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
     synced = False
-    if count >= 25 and count % 25 == 0: synced = await train_and_sync()
-    return web.json_response({"accepted":True,"local_observations":count,"sync_attempted":count >= 25 and count % 25 == 0,"synced":synced})
+    if count >= 25 and count % 25 == 0:
+        synced = await train_and_sync()
+
+    ml_training = None
+
+    # Train local ML models every 100 new opted-in observations.
+    if count >= 100 and count % 100 == 0:
+        try:
+            with db() as con:
+                rows = con.execute(
+                    "SELECT host, path_template, status, observed_at "
+                    "FROM observations ORDER BY id"
+                ).fetchall()
+
+            ml_training = await asyncio.to_thread(
+                train_ml, rows, epochs=10, trusted_local=True
+            )
+        except Exception as exc:
+            print(f"Local ML training failed: {type(exc).__name__}: {exc}")
+
+    return web.json_response({
+        "accepted": True,
+        "local_observations": count,
+        "sync_attempted": count >= 25 and count % 25 == 0,
+        "synced": synced,
+        "ml_training": ml_training,
+        "local_prediction": local_prediction
+    })
 
 def train():
     with db() as con: rows = con.execute("SELECT status,path_template FROM observations").fetchall()
@@ -113,8 +172,10 @@ def train():
     total = max(1,len(rows))
     return {"status":{k:v/total for k,v in buckets.items()},"path_depth":{str(i):v/total for i,v in enumerate(depths)},"sample_count":len(rows)}
 
+
 async def train_and_sync():
     ident = identity()
+
     if not ident.get("name") or not ident.get("monitoring_enabled"):
         return False
 
@@ -129,7 +190,12 @@ async def train_and_sync():
             "model": train()
         }
 
+        # Do not upload an insufficient local sample.
+        if payload["model"]["sample_count"] < 25:
+            return False
+
         async with ClientSession() as session:
+            # Register device.
             async with session.post(
                 CLOUD_URL + "/api/register",
                 json={
@@ -142,12 +208,19 @@ async def train_and_sync():
                 if registration.status != 200:
                     return False
 
-            raw = json.dumps(payload, separators=(",", ":")).encode()
+            # Sign and upload local model summary.
+            raw = json.dumps(
+                payload, separators=(",", ":")
+            ).encode()
+
             timestamp = str(int(time.time()))
             nonce = secrets.token_hex(16)
             message = timestamp.encode() + b"." + nonce.encode() + b"." + raw
+
             signature = hmac.new(
-                bytes.fromhex(device_key), message, hashlib.sha256
+                bytes.fromhex(device_key),
+                message,
+                hashlib.sha256
             ).hexdigest()
 
             headers = {
@@ -164,10 +237,45 @@ async def train_and_sync():
                 headers=headers,
                 timeout=8
             ) as response:
-                return response.status == 200
+                if response.status != 200:
+                    return False
+
+            # Download aggregated global model.
+            async with session.get(
+                CLOUD_URL + "/api/model",
+                timeout=8
+            ) as response:
+                if response.status != 200:
+                    return False
+
+                global_model = await response.json()
+
+            if (
+                not isinstance(global_model, dict)
+                or not isinstance(global_model.get("round"), int)
+                or not isinstance(global_model.get("status"), dict)
+                or not isinstance(global_model.get("path_depth"), dict)
+            ):
+                return False
+
+            # Save model atomically on this device.
+            temp_file = GLOBAL_MODEL.with_suffix(".tmp")
+            temp_file.write_text(
+                json.dumps(global_model, indent=2)
+            )
+
+            try:
+                temp_file.chmod(0o600)
+            except OSError:
+                pass
+
+            temp_file.replace(GLOBAL_MODEL)
+
+            return True
 
     except Exception:
         return False
+
 
 async def status(request):
     ident=identity()
