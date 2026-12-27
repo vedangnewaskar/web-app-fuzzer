@@ -31,7 +31,7 @@ jobs:
       - name: Build Windows one-file EXE
         if: runner.os == 'Windows'
         shell: pwsh
-        run: pyinstaller --noconfirm --clean --onefile --windowed --name WebAppFuzzer --add-data "frontend/dist;frontend/dist" --add-data "configs;configs" --collect-all aiohttp --collect-all webview --collect-all tensorflow --collect-all sklearn --collect-all numpy desktop/packaged.py
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name WebAppFuzzer --add-data "frontend/dist;frontend/dist" --add-data "configs;configs" --collect-all aiohttp --collect-all webview --collect-all tensorflow --collect-all sklearn --collect-all tensorflow --collect-all sklearn --collect-all numpy --paths . --hidden-import=fl_agent.agent --collect-submodules fl_agent desktop/packaged.py
       - name: Build macOS app bundle
         if: runner.os == 'macOS'
         run: pyinstaller --noconfirm --clean --windowed --name WebAppFuzzer --add-data "frontend/dist:frontend/dist" --add-data "configs:configs" --collect-all aiohttp --collect-all webview --collect-all tensorflow --collect-all sklearn --collect-all numpy desktop/packaged.py
